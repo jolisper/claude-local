@@ -1,0 +1,41 @@
+> 2026/02/27 13:56:40.000820525  length=426 from=0 to=425
+POST /v1/messages?beta=true HTTP/1.1\r
+Host: localhost:9999\r
+User-Agent: curl/8.5.0\r
+Accept: */*\r
+Content-Type: application/json\r
+Authorization: Bearer lmstudio\r
+anthropic-version: 2023-06-01\r
+Content-Length: 211\r
+\r
+{"model": "lmstudio-community/Qwen2.5-Coder-1.5B-Instruct-GGUF", "max_tokens": 100, "messages": [{"role": "user", "content": [{"type": "text", "text": "Write a hello world program in Python. Keep it short."}]}]}< 2026/02/27 13:56:43.000418310  length=913 from=0 to=912
+HTTP/1.1 200 OK\r
+X-Powered-By: Express\r
+Access-Control-Allow-Origin: *\r
+Access-Control-Allow-Headers: *\r
+Content-Type: application/json; charset=utf-8\r
+Content-Length: 611\r
+ETag: W/"263-wQ5wbL2YtJzDst3BIGGzn95fUvs"\r
+Date: Fri, 27 Feb 2026 16:56:43 GMT\r
+Connection: keep-alive\r
+Keep-Alive: timeout=5\r
+\r
+{
+  "id": "msg_tq0ayoq8oxx8wh9lmqwe",
+  "type": "message",
+  "role": "assistant",
+  "content": [
+    {
+      "type": "text",
+      "text": "Sure! Here's a simple \\"Hello, World!\\" program in Python:\\n\\n```python\\nprint(\\"Hello, World!\\")\\n```\\n\\nSave this code in a file with a `.py` extension (e.g., `hello.py`). Then run the program by executing `python hello.py` in your terminal or command prompt."
+    }
+  ],
+  "model": "qwen2.5-coder-1.5b-instruct",
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 31,
+    "output_tokens": 65,
+    "cache_read_input_tokens": 14
+  }
+}2026/02/27 13:56:45 socat[378014] W exiting on signal 15
