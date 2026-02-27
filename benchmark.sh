@@ -1,83 +1,153 @@
 #!/usr/bin/env bash
-# Replay the captured request.json against LM Studio and measure performance.
-# Requires: request.json in the same directory (produced by capture.sh)
+# Benchmark LM Studio cold-prefill performance.
+#
+# Each run injects a unique nonce into the user message to bust the KV cache,
+# forcing a full prefill every time. Uses streaming to measure TTFT precisely:
+# TTFT = time from request sent to first text token received = prefill duration.
+#
+# Usage: ./benchmark.sh [runs]   (default: 3)
 
 REQUEST="request.json"
-ENDPOINT="http://localhost:1234/v1/messages?beta=true"
-RUNS=${1:-3}   # number of runs, default 3
+ENDPOINT="http://localhost:1234/v1/messages"
+RUNS=${1:-3}
 
 if [[ ! -f "$REQUEST" ]]; then
     echo "ERROR: $REQUEST not found. Run capture.sh first."
     exit 1
 fi
 
-echo "Replaying $REQUEST against LM Studio ($RUNS runs)"
-echo "Endpoint: $ENDPOINT"
-echo ""
+python3 << PYEOF
+import json, time, random, string, urllib.request
 
-total_ttft=0
-total_tps=0
+REQUEST = "$REQUEST"
+ENDPOINT = "$ENDPOINT"
+RUNS = $RUNS
 
-for i in $(seq 1 $RUNS); do
-    echo "--- Run $i/$RUNS ---"
+d_base = json.load(open(REQUEST))
 
-    # Measure total time (non-streaming for simplicity)
-    t_start=$(date +%s%N)
+# Estimate input size from the base payload
+sys_len = len(str(d_base.get('system', '')))
+tools_len = len(json.dumps(d_base.get('tools', [])))
+msgs_len = len(json.dumps(d_base.get('messages', [])))
+approx_tokens = (sys_len + tools_len + msgs_len) // 4
 
-    # Cap max_tokens for consistent benchmark runs
-    payload=$(python3 -c "
-import json, sys
-d = json.load(open('$REQUEST'))
-d['max_tokens'] = 150
-print(json.dumps(d))
-")
+print(f"Replaying {REQUEST} against LM Studio ({RUNS} runs)")
+print(f"Endpoint: {ENDPOINT}")
+print(f"Approx input tokens: ~{approx_tokens}")
+print(f"Thinking: disabled  |  Stream: true  |  Max output: 150 tokens")
+print(f"Cache busting: unique nonce injected per run")
+print()
 
-    result=$(curl -s "$ENDPOINT" \
-        -H "Content-Type: application/json" \
-        -H "Authorization: Bearer lmstudio" \
-        -H "anthropic-version: 2023-06-01" \
-        -d "$payload")
+total_ttft_ms = 0
+total_tps = 0
+successful = 0
 
-    t_end=$(date +%s%N)
-    total_ms=$(( (t_end - t_start) / 1000000 ))
+for i in range(1, RUNS + 1):
+    print(f"--- Run {i}/{RUNS} ---")
 
-    # Parse output tokens from response
-    out_tokens=$(echo "$result" | python3 -c "
-import sys, json
-try:
-    d = json.load(sys.stdin)
-    print(d['usage']['output_tokens'])
-except Exception as e:
-    print(0)
-" 2>/dev/null)
+    d = json.loads(json.dumps(d_base))  # deep copy
+    d['stream'] = True
+    d['thinking'] = {'type': 'disabled'}
+    d['max_tokens'] = 150
 
-    stop_reason=$(echo "$result" | python3 -c "
-import sys, json
-try:
-    d = json.load(sys.stdin)
-    print(d.get('stop_reason', 'unknown'))
-except:
-    print('error')
-" 2>/dev/null)
+    # Inject nonce into last user message to bust KV cache
+    nonce = ''.join(random.choices(string.ascii_lowercase, k=8))
+    msgs = d.get('messages', [])
+    if msgs:
+        last = msgs[-1]
+        if isinstance(last.get('content'), str):
+            last['content'] += f' [{nonce}]'
+        elif isinstance(last.get('content'), list):
+            for block in last['content']:
+                if block.get('type') == 'text':
+                    block['text'] += f' [{nonce}]'
+                    break
 
-    if [[ "$out_tokens" -gt 0 ]]; then
-        # Estimate TTFT as ~500ms (from previous measurement), isolate generation time
-        gen_ms=$(( total_ms - 500 ))
-        tps=$(python3 -c "print(f'{$out_tokens / ($gen_ms / 1000):.1f}')")
-        echo "  total time:    ${total_ms}ms"
-        echo "  output tokens: $out_tokens"
-        echo "  stop reason:   $stop_reason"
-        echo "  throughput:    ~${tps} tok/s"
-        total_ttft=$((total_ttft + 500))
-        total_tps=$(python3 -c "print($total_tps + $out_tokens / ($gen_ms / 1000))")
-    else
-        echo "  ERROR or empty response:"
-        echo "$result" | python3 -m json.tool 2>/dev/null || echo "$result"
-    fi
-    echo ""
-done
+    body = json.dumps(d).encode()
+    req = urllib.request.Request(
+        ENDPOINT,
+        data=body,
+        headers={
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer lmstudio',
+            'anthropic-version': '2023-06-01',
+        },
+        method='POST'
+    )
 
-if [[ $RUNS -gt 1 ]]; then
-    echo "=== Average ==="
-    python3 -c "print(f'  throughput: ~{$total_tps / $RUNS:.1f} tok/s')"
-fi
+    t_start = time.time()
+    t_first_token = None
+    out_tokens = 0
+    stop_reason = 'unknown'
+    error = None
+
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            buf = b''
+            while True:
+                chunk = resp.read(256)
+                if not chunk:
+                    break
+                buf += chunk
+                while b'\n\n' in buf:
+                    event_bytes, buf = buf.split(b'\n\n', 1)
+                    for line in event_bytes.split(b'\n'):
+                        if not line.startswith(b'data: '):
+                            continue
+                        data = line[6:]
+                        if data == b'[DONE]':
+                            continue
+                        try:
+                            obj = json.loads(data)
+                        except Exception:
+                            continue
+
+                        etype = obj.get('type', '')
+
+                        # First non-empty text_delta = prefill done
+                        if etype == 'content_block_delta' and t_first_token is None:
+                            delta = obj.get('delta', {})
+                            if delta.get('type') == 'text_delta' and delta.get('text'):
+                                t_first_token = time.time()
+
+                        if etype == 'message_delta':
+                            out_tokens = obj.get('usage', {}).get('output_tokens', 0)
+                            stop_reason = obj.get('delta', {}).get('stop_reason', 'unknown')
+
+    except Exception as e:
+        error = str(e)
+
+    t_end = time.time()
+
+    if error:
+        print(f"  ERROR: {error}")
+        print()
+        continue
+
+    if t_first_token is None:
+        print(f"  ERROR: no text tokens received (stop_reason may be tool_use or error)")
+        print()
+        continue
+
+    ttft_ms   = (t_first_token - t_start) * 1000
+    gen_ms    = (t_end - t_first_token) * 1000
+    total_ms  = (t_end - t_start) * 1000
+    tps       = out_tokens / (gen_ms / 1000) if gen_ms > 0 else 0
+
+    print(f"  total time:       {total_ms/1000:.1f}s")
+    print(f"  TTFT (prefill):   {ttft_ms/1000:.1f}s")
+    print(f"  generation time:  {gen_ms/1000:.1f}s")
+    print(f"  output tokens:    {out_tokens}")
+    print(f"  stop reason:      {stop_reason}")
+    print(f"  throughput:       ~{tps:.1f} tok/s")
+
+    total_ttft_ms += ttft_ms
+    total_tps += tps
+    successful += 1
+    print()
+
+if successful > 1:
+    print("=== Average ===")
+    print(f"  TTFT (prefill):  {total_ttft_ms/successful/1000:.1f}s")
+    print(f"  throughput:      ~{total_tps/successful:.1f} tok/s")
+PYEOF

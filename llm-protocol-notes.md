@@ -302,6 +302,118 @@ The `-500` subtracts an approximate TTFT of 500ms to isolate generation speed fr
 
 ---
 
+## M4 Pro benchmark (macOS, 2026-02)
+
+### Hardware
+
+| Component | Spec |
+|-----------|------|
+| Machine | MacBook Pro 16" |
+| Chip | Apple M4 Pro |
+| CPU | 12 cores (8 performance + 4 efficiency) |
+| Memory | 48 GB LPDDR5 unified memory |
+| OS | macOS 15.7.3 (Sequoia) |
+
+The M4 Pro has no discrete GPU — the CPU, GPU, and Neural Engine share the same unified memory pool with ~273 GB/s bandwidth. There is no VRAM/RAM split and no PCIe bottleneck for the KV cache.
+
+### Setup
+
+- Model: `qwen/qwen3-8b` (5× larger than the Linux test)
+- n_ctx: 32,768
+- LM Studio local server, Anthropic-compatible endpoint
+- Input: captured real Claude Code session payload (~18,600 tokens)
+- Thinking mode: **enabled** (Claude Code default, `budget_tokens: 31999`)
+
+### Real interactive session results (from LM Studio server logs)
+
+Every turn — including the second "hi" — paid the full prefill cost:
+
+| Turn | Input tokens | Prefill time | Generation time | Total |
+|------|-------------|--------------|-----------------|-------|
+| 1 | 18,588 | ~71s | ~4s (120 tokens) | ~75s |
+| 2 | 18,891 | ~74s | ~7s (173 tokens) | ~81s |
+
+Prefill dominates completely. ~75 seconds per turn regardless of which turn it is.
+
+### Why every turn pays full prefill cost
+
+The Anthropic Messages API is stateless — the full context (system + tools + conversation history) is resent on every request. LM Studio does not implement persistent prefix caching across API calls. Every request is treated as fully cold.
+
+Additionally, when thinking mode is enabled, the assistant's previous response includes a `thinking` block with content that changes every turn. Even if LM Studio attempted prefix caching, the growing conversation history and variable thinking content invalidate any reuse beyond the current request.
+
+### Benchmark script results (misleading)
+
+An earlier version of `benchmark.sh` replayed the identical `request.json` without cache busting, reporting ~30 tok/s. This was wrong — LM Studio served runs 2 and 3 from its KV cache, measuring near-zero prefill cost.
+
+The fixed `benchmark.sh` injects a unique nonce into the user message each run and uses streaming to measure TTFT directly. However, the nonce only changes a few tokens at the end of the user message; the system prompt and tools prefix (~17K tokens) remains identical. LM Studio prefix-caches that portion across API calls, so the benchmark ends up processing only ~1,069 tokens instead of ~18,900, reporting a misleadingly fast 5.8s TTFT.
+
+**The real cold-prefill number is the one from the live session log: ~75 seconds per turn.**
+
+### Comparison: Linux GTX 1650 vs Mac M4 Pro
+
+| | Linux (GTX 1650) | Mac M4 Pro |
+|---|---|---|
+| Model | qwen/qwen3-1.7b | qwen/qwen3-8b |
+| VRAM architecture | 4 GB discrete (PCIe bottleneck) | 48 GB unified (no split) |
+| Every-turn TTFT | ~4 min | ~75s |
+| Generation throughput | ~1.5 tok/s | ~40-55 tok/s |
+| Usable interactively? | No | No |
+
+The M4 Pro is ~3× faster and runs a 5× larger model, but the fundamental conclusion is unchanged: **prefill at ~19K tokens is the bottleneck on both machines, and every turn pays it in full.**
+
+---
+
+## How Anthropic's hosted API handles this differently
+
+### Prompt caching
+
+Claude Code marks specific portions of every request with `cache_control` markers:
+
+```json
+"system": [
+  {"type": "text", "text": "...", "cache_control": {"type": "ephemeral"}},
+  {"type": "text", "text": "...", "cache_control": {"type": "ephemeral"}}
+]
+```
+
+These are instructions to Anthropic's servers to compute the KV activations for those blocks once and store them server-side. On subsequent requests, those cached KV states are reused — the tokens are never re-prefilled.
+
+The response shows exactly what happened:
+
+```json
+"usage": {
+  "input_tokens": 450,
+  "cache_read_input_tokens": 18150,
+  "cache_creation_input_tokens": 0
+}
+```
+
+`cache_read_input_tokens: 18150` means 18,150 tokens were served from the KV cache. Only the 450 new conversation tokens required actual computation.
+
+LM Studio ignores `cache_control` entirely and always returns `cache_read_input_tokens: 0`.
+
+### Per-turn cost on Anthropic's API vs local
+
+| Turn | Anthropic API | LM Studio (local) |
+|------|--------------|-------------------|
+| 1 (cache creation) | ~1-2s (full prefill once, then cached) | ~75s |
+| 2+ (cache hit) | ~200-500ms (only new tokens prefilled) | ~75s (full cost every time) |
+
+After the first turn on Anthropic's API, Claude Code sessions feel nearly instant because only a few hundred new tokens need prefilling each turn. The ~17K token system prompt and tool definitions are never recomputed.
+
+### The hardware gap
+
+Even for tokens that do need fresh computation, Anthropic runs on H100s or TPUs with HBM3 memory bandwidth of ~3.35 TB/s. The M4 Pro's unified memory bandwidth is ~273 GB/s — roughly 12× lower. Prefill is a memory-bandwidth-bound operation (reading model weights and KV cache), so this difference directly multiplies prefill time.
+
+### What local inference would need to match the hosted API
+
+1. **Persistent prefix KV caching** that respects `cache_control` boundaries across API calls — so the system prompt and tool schemas are computed once and reused, not re-prefilled on every request.
+2. **Higher memory bandwidth** for the tokens that do need fresh computation.
+
+Without (1), every local turn pays ~75s regardless of hardware. With (1) alone, subsequent turns would drop to a few seconds (only the new conversation tokens). (2) would further reduce that.
+
+---
+
 ## LM Studio compatibility summary (verified live)
 
 | Feature | Status | Notes |
